@@ -323,3 +323,12 @@ def test_real_tlx_accepts_valid_and_rejects_invalid_traces(tmp_path: Path) -> No
         cfg.write("CONSTRAINT PastInitial\n")
     with pytest.raises(TraceValidationError, match="no reachable trace states"):
         validate_trace_events(spec_dir, [{"event": "Inc", "x": 1}], trace_tla=trace_tla, trace_cfg=trace_cfg)
+
+
+def test_cli_reports_float_value_without_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spec_dir, _, _ = _write_smoke(tmp_path / "counter")
+    trace = tmp_path / "float.ndjson"
+    trace.write_text('{"event": "Inc", "x": 1.5}\n', encoding="utf-8")
+    rc = main([str(spec_dir), str(trace), "--checker-cmd", "true {spec}"])
+    assert rc == 1
+    assert "float" in capsys.readouterr().err

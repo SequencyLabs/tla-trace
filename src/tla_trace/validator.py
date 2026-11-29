@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         required = [item.strip() for item in args.require_actions.split(",") if item.strip()]
         validate_trace_files(args.spec, args.traces, require_actions=required or None, checker_cmd=args.checker_cmd)
-    except TraceValidationError as exc:
+    except (TraceValidationError, TypeError, ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0

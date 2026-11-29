@@ -2,7 +2,7 @@
 
 This repository is a read-only mirror from our internal codebase. We monitor issues, but we do not accept pull requests here.
 
-`tla-trace` validates NDJSON execution traces against TLA+ specifications with any TLC-compatible checker. It requires Python 3.10 or newer and has zero runtime dependencies.
+`tla-trace` validates NDJSON execution traces against TLA+ specifications with any TLC-compatible checker. It requires Python 3.10 or newer and has zero Python runtime dependencies.
 
 ## Install
 
@@ -10,12 +10,38 @@ This repository is a read-only mirror from our internal codebase. We monitor iss
 pip install tla-trace
 ```
 
-## Usage
+## Example spec
 
-Each line in a trace file is one JSON object. `tla-trace` writes `TraceData.tla` (`TraceLog`), runs the checker, and verifies that the search completes without errors.
+A trace spec must require full consumption of `TraceLog` (for example with a `TraceAccepted` property in the `.cfg`), or a diverging trace stops early and passes silently.
+
+`counter/CounterTrace.tla`:
+
+```tla
+---- MODULE CounterTrace ----
+EXTENDS Integers, Sequences, TraceData
+VARIABLES x, idx
+
+Init == x = 0 /\ idx = 1
+StepInc == idx <= Len(TraceLog) /\ TraceLog[idx].event = "Inc" /\ x' = x + 1 /\ x' = TraceLog[idx].x /\ idx' = idx + 1
+StepReset == idx <= Len(TraceLog) /\ TraceLog[idx].event = "Reset" /\ x' = 0 /\ x' = TraceLog[idx].x /\ idx' = idx + 1
+TraceDone == idx > Len(TraceLog) /\ UNCHANGED <<x, idx>>
+Next == StepInc \/ StepReset \/ TraceDone
+TraceSpec == Init /\ [][Next]_<<x, idx>> /\ WF_<<x, idx>>(Next)
+TraceAccepted == <>(idx > Len(TraceLog))
+====
+```
+
+`counter/CounterTrace.cfg`:
+
+```
+SPECIFICATION TraceSpec
+PROPERTY TraceAccepted
+```
+
+Run it against an NDJSON file (one JSON object per line):
 
 ```sh
-tla-trace counter run1.ndjson run2.ndjson --require-actions StepInc,StepReset
+tla-trace counter run1.ndjson --require-actions StepInc,StepReset
 ```
 
 JSON mapping:
@@ -28,16 +54,16 @@ JSON mapping:
 
 ## Model checkers
 
-Pass a command template with `--checker-cmd` or `TLA_CHECKER_CMD`. Supported placeholders: `{spec}`, `{cfg}`, `{metadir}`.
+Pass a command template with `--checker-cmd` or `TLA_CHECKER_CMD`. Placeholders: `{spec}`, `{cfg}`, `{metadir}`.
 
-TLX (default; builds a pinned `tlx` binary with Cargo if no checker is set):
+TLX (default on POSIX; builds a pinned `tlx` binary with Cargo on first use):
 
 ```sh
 tla-trace counter trace.ndjson \
   --checker-cmd "tlx check {spec} -tlc -config {cfg} -workers 1 -coverage 1 -metadir {metadir}"
 ```
 
-Everystate:
+Everystate (`cargo install everystate`):
 
 ```sh
 export TLA_CHECKER_CMD="everystate check {spec} -config {cfg} -workers 1 -coverage 1 -metadir {metadir}"
