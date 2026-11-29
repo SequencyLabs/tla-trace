@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tla-trace"
+version = "0.1.0"
+description = "Validate NDJSON execution traces against TLA+ specifications with any TLC-compatible checker."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["tla+", "tlc", "tlx", "everystate", "trace-validation", "formal-methods", "ndjson"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Software Development :: Quality Assurance",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+tla-trace = "tla_trace.validator:main"
+
+[project.urls]
+Homepage = "https://github.com/SequencyLabs/tla-trace"
+Repository = "https://github.com/SequencyLabs/tla-trace"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tla_trace"]
