@@ -30,6 +30,11 @@ TLA_KEYWORDS = frozenset({
     "QED", "RECURSIVE", "SF_", "STATE", "SUBSET", "SUFFICES", "TAKE", "TEMPORAL", "THEN",
     "THEOREM", "UNCHANGED", "UNION", "USE", "VARIABLE", "VARIABLES", "WF_", "WITH", "WITNESS",
 })
+CFG_KEYWORDS = frozenset({
+    "SPECIFICATION", "INIT", "NEXT", "CONSTANT", "CONSTANTS", "INVARIANT", "INVARIANTS",
+    "PROPERTY", "PROPERTIES", "CONSTRAINT", "CONSTRAINTS", "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS",
+    "SYMMETRY", "VIEW", "CHECK_DEADLOCK", "ALIAS", "POSTCONDITION",
+})
 
 
 class TraceValidationError(RuntimeError):
@@ -120,6 +125,31 @@ def parse_action_coverage(output: str) -> dict[str, int]:
     return hits
 
 
+def _has_trace_accepted_property(cfg_text: str) -> bool:
+    in_properties = False
+    for raw_line in cfg_text.splitlines():
+        line = raw_line.split("\\*", 1)[0].strip()
+        if not line:
+            continue
+        tokens = line.split()
+        if tokens[0] in CFG_KEYWORDS:
+            in_properties = tokens[0] in {"PROPERTY", "PROPERTIES"}
+            if in_properties and "TraceAccepted" in tokens[1:]:
+                return True
+        elif in_properties and "TraceAccepted" in tokens:
+            return True
+    return False
+
+
+def _require_trace_accepted(trace_cfg: Path) -> None:
+    try:
+        cfg_text = trace_cfg.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise TraceValidationError(f"{trace_cfg}: {exc}") from exc
+    if not _has_trace_accepted_property(cfg_text):
+        raise TraceValidationError(f"{trace_cfg}: trace config must check PROPERTY TraceAccepted")
+
+
 def find_trace_spec(spec: Path) -> tuple[Path, Path, Path]:
     if spec.is_file():
         spec_dir = spec.parent
@@ -181,6 +211,7 @@ def validate_trace_events(
         trace_cfg = trace_cfg or found_cfg
     else:
         spec_dir = spec.parent if spec.is_file() else spec
+    _require_trace_accepted(trace_cfg)
     with tempfile.TemporaryDirectory(prefix=f"tla-trace-{name}-") as tmp:
         work_dir = Path(tmp)
         for src in spec_dir.iterdir():

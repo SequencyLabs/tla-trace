@@ -332,3 +332,35 @@ def test_cli_reports_float_value_without_traceback(tmp_path: Path, capsys: pytes
     rc = main([str(spec_dir), str(trace), "--checker-cmd", "true {spec}"])
     assert rc == 1
     assert "float" in capsys.readouterr().err
+
+
+def test_trace_cfg_must_include_property_trace_accepted(tmp_path: Path) -> None:
+    spec_dir, trace_tla, trace_cfg = _write_smoke(tmp_path / "counter")
+    checker = _write_fake_checker(
+        tmp_path,
+        """
+print("2 states generated, 2 distinct states found, 0 states left on queue.")
+print("<StepInc line 27, col 1 to line 32, col 17 of module CounterTrace>: 1:1")
+print("Model checking completed. No error has been found.")
+""",
+    )
+    cmd = [sys.executable, str(checker), "{spec}"]
+
+    trace_cfg.write_text("SPECIFICATION TraceSpec\nCHECK_DEADLOCK FALSE\n", encoding="utf-8")
+    with pytest.raises(TraceValidationError, match="PROPERTY TraceAccepted"):
+        validate_trace_events(spec_dir, [{"event": "Inc", "x": 1}], trace_tla=trace_tla, trace_cfg=trace_cfg, checker_cmd=cmd)
+
+    trace_cfg.write_text(
+        "SPECIFICATION TraceSpec\nCHECK_DEADLOCK FALSE\n\\* PROPERTY TraceAccepted\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TraceValidationError, match="PROPERTY TraceAccepted"):
+        validate_trace_events(spec_dir, [{"event": "Inc", "x": 1}], trace_tla=trace_tla, trace_cfg=trace_cfg, checker_cmd=cmd)
+
+    trace_cfg.write_text(
+        "SPECIFICATION TraceSpec\nCHECK_DEADLOCK FALSE\nPROPERTIES\n  TraceAccepted\n",
+        encoding="utf-8",
+    )
+    assert validate_trace_events(
+        spec_dir, [{"event": "Inc", "x": 1}], trace_tla=trace_tla, trace_cfg=trace_cfg, checker_cmd=cmd
+    ) == {"StepInc": 1}
