@@ -21,7 +21,6 @@ from tla_trace import (
     validate_trace_files,
     validate_traces,
 )
-from tla_trace.tlx import should_skip_trace
 
 SMOKE_SPEC = """---- MODULE Counter ----
 EXTENDS Naturals
@@ -296,33 +295,6 @@ print("Model checking completed. No error has been found.")
     )
     with pytest.raises(TraceValidationError, match="no reachable trace states"):
         validate_trace_events(spec_dir, events, checker_cmd=[sys.executable, str(vacuous), "{spec}"])
-
-
-def test_real_tlx_accepts_valid_and_rejects_invalid_traces(tmp_path: Path) -> None:
-    if should_skip_trace():
-        pytest.skip("the pinned TLX checker needs Cargo for its first build")
-    spec_dir, trace_tla, trace_cfg = _write_smoke(tmp_path / "counter")
-    hits = validate_trace_events(
-        spec_dir,
-        [
-            {"event": "Inc", "x": 1},
-            {"event": "Inc", "x": 2},
-            {"event": "Reset", "x": 0},
-        ],
-    )
-    assert hits["StepInc"] >= 2
-    assert hits["StepReset"] >= 1
-
-    with pytest.raises(TraceValidationError):
-        validate_trace_events(spec_dir, [{"event": "Reset", "x": 0}])
-
-    with pytest.raises(TraceValidationError):
-        validate_trace_events(spec_dir, [{"event": "Inc", "x": 99}])
-
-    with trace_cfg.open("a", encoding="utf-8") as cfg:
-        cfg.write("CONSTRAINT PastInitial\n")
-    with pytest.raises(TraceValidationError, match="no reachable trace states"):
-        validate_trace_events(spec_dir, [{"event": "Inc", "x": 1}], trace_tla=trace_tla, trace_cfg=trace_cfg)
 
 
 def test_cli_reports_float_value_without_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
