@@ -1,5 +1,3 @@
-"""Validate NDJSON execution traces against a TLA+ specification."""
-
 from __future__ import annotations
 
 import argparse

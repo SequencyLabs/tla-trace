@@ -1,5 +1,3 @@
-"""Validate NDJSON execution traces against TLA+ specifications."""
-
 from tla_trace.validator import (
     TraceValidationError,
     build_checker_cmd,

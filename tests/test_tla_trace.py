@@ -1,5 +1,3 @@
-"""Unit and integration tests for tla_trace."""
-
 from __future__ import annotations
 
 import json

@@ -1,5 +1,3 @@
-"""Build the pinned TLX release once and share its executable across checks."""
-
 from __future__ import annotations
 
 import fcntl
