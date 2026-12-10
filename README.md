@@ -63,13 +63,6 @@ tla-trace counter trace.ndjson \
   --checker-cmd "tlx check {spec} -tlc -config {cfg} -workers 1 -coverage 1 -metadir {metadir}"
 ```
 
-Everystate (`cargo install everystate`):
-
-```sh
-export TLA_CHECKER_CMD="everystate check {spec} -config {cfg} -workers 1 -coverage 1 -metadir {metadir}"
-tla-trace counter trace.ndjson --require-actions StepInc,StepReset
-```
-
 Java TLC:
 
 ```sh
