@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -76,219 +77,175 @@ def to_tla_value(value: object) -> str:
 
 
 def render_trace_data_module(events: Sequence[Mapping[str, object]]) -> str:
-    lines = [
-        "---- MODULE TraceData ----",
-        "EXTENDS Integers, Sequences",
-        "",
-        "TraceLog == <<",
-    ]
-    for idx, event in enumerate(events):
-        suffix = "," if idx + 1 < len(events) else ""
-        lines.append(f"  {to_tla_value(event)}{suffix}")
-    lines.extend([">>", "====", ""])
-    return "\n".join(lines)
+    entries = ",\n".join(f"  {to_tla_value(event)}" for event in events)
+    return f"---- MODULE TraceData ----\nEXTENDS Integers, Sequences\n\nTraceLog == <<\n{entries}\n>>\n====\n"
 
 
-def load_ndjson(path: Path) -> list[dict[str, object]]:
-    try:
-        content = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise TraceValidationError(f"{path}: {exc}") from exc
+def _parse_ndjson(text: str, source: str) -> list[dict[str, object]]:
     events: list[dict[str, object]] = []
-    for line_no, raw in enumerate(content.splitlines(), start=1):
+    for line_no, raw in enumerate(text.splitlines(), start=1):
         stripped = raw.strip()
         if not stripped:
             continue
         try:
             item = json.loads(stripped)
         except json.JSONDecodeError as exc:
-            raise TraceValidationError(f"{path}:{line_no}: invalid JSON: {exc.msg}") from exc
+            raise TraceValidationError(f"{source}:{line_no}: invalid JSON: {exc.msg}") from exc
         if not isinstance(item, dict):
-            raise TraceValidationError(f"{path}:{line_no}: expected JSON object, got {type(item).__name__}")
+            raise TraceValidationError(f"{source}:{line_no}: expected JSON object, got {type(item).__name__}")
         events.append(item)
     if not events:
-        raise TraceValidationError(f"{path}: trace contains no events")
+        raise TraceValidationError(f"{source}: trace contains no events")
     return events
 
 
+def load_ndjson(path: Path) -> list[dict[str, object]]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise TraceValidationError(f"{path}: {exc}") from exc
+    return _parse_ndjson(text, str(path))
+
+
 def parse_action_coverage(output: str) -> dict[str, int]:
-    hits: dict[str, int] = {}
+    hits: Counter[str] = Counter()
     for line in output.splitlines():
         match = ACTION_COVERAGE_RE.match(line.strip())
         if match:
-            action = match.group(1)
-            distinct_states = int(match.group(3))
-            total_states = int(match.group(4))
-            hits[action] = hits.get(action, 0) + max(distinct_states, total_states)
-    return hits
+            hits[match.group(1)] += max(int(match.group(3)), int(match.group(4)))
+    return dict(hits)
 
 
-def _has_trace_accepted_property(cfg_text: str) -> bool:
-    in_properties = False
-    for raw_line in cfg_text.splitlines():
-        line = raw_line.split("\\*", 1)[0].strip()
-        if not line:
-            continue
-        tokens = line.split()
-        if tokens[0] in CFG_KEYWORDS:
-            in_properties = tokens[0] in {"PROPERTY", "PROPERTIES"}
-            if in_properties and "TraceAccepted" in tokens[1:]:
+def _checks_trace_accepted(cfg_text: str) -> bool:
+    section = None
+    for line in cfg_text.splitlines():
+        for token in line.split("\\*", 1)[0].split():
+            if token in CFG_KEYWORDS:
+                section = token
+            elif token == "TraceAccepted" and section in {"PROPERTY", "PROPERTIES"}:
                 return True
-        elif in_properties and "TraceAccepted" in tokens:
-            return True
     return False
 
 
-def _require_trace_accepted(trace_cfg: Path) -> None:
-    try:
-        cfg_text = trace_cfg.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise TraceValidationError(f"{trace_cfg}: {exc}") from exc
-    if not _has_trace_accepted_property(cfg_text):
-        raise TraceValidationError(f"{trace_cfg}: trace config must check PROPERTY TraceAccepted")
-
-
-def find_trace_spec(spec: Path) -> tuple[Path, Path, Path]:
+def _load_trace_spec(spec: Path) -> Path:
     if spec.is_file():
-        spec_dir = spec.parent
         trace_tla = spec
     elif spec.is_dir():
-        trace_tlas = sorted(spec.glob("*Trace.tla"))
-        if len(trace_tlas) != 1:
-            raise TraceValidationError(f"Expected exactly one *Trace.tla in {spec}, found {trace_tlas}")
-        spec_dir = spec
-        trace_tla = trace_tlas[0]
+        candidates = sorted(spec.glob("*Trace.tla"))
+        if len(candidates) != 1:
+            raise TraceValidationError(f"Expected exactly one *Trace.tla in {spec}, found {candidates}")
+        trace_tla = candidates[0]
     else:
         raise TraceValidationError(f"Unknown TLA+ spec path: {spec}")
     trace_cfg = trace_tla.with_suffix(".cfg")
-    if not trace_cfg.is_file():
-        raise TraceValidationError(f"Missing trace config: {trace_cfg}")
-    return spec_dir, trace_tla, trace_cfg
-
-
-def build_checker_cmd(
-    checker_cmd: str | Sequence[str] | None,
-    *,
-    spec: str,
-    cfg: str,
-    metadir: Path,
-) -> list[str]:
-    raw: str | Sequence[str] | None = checker_cmd if checker_cmd is not None else os.environ.get("TLA_CHECKER_CMD")
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        from tla_trace.tlx import ensure_tlx
-
-        return [
-            str(ensure_tlx()), "check", spec, "-tlc", "-config", cfg,
-            "-workers", "1", "-coverage", "1", "-metadir", str(metadir),
-        ]
-    values = {"spec": spec, "cfg": cfg, "metadir": str(metadir)}
     try:
-        tokens = shlex.split(raw) if isinstance(raw, str) else list(raw)
+        cfg_text = trace_cfg.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise TraceValidationError(f"Missing trace config: {trace_cfg}") from exc
+    except OSError as exc:
+        raise TraceValidationError(f"{trace_cfg}: {exc}") from exc
+    if not _checks_trace_accepted(cfg_text):
+        raise TraceValidationError(f"{trace_cfg}: trace config must check PROPERTY TraceAccepted")
+    return trace_tla
+
+
+def _configured_checker(
+    checker_cmd: str | Sequence[str] | None, env_checker_cmd: str | None
+) -> str | Sequence[str] | None:
+    template = env_checker_cmd if checker_cmd is None else checker_cmd
+    if template is None or (isinstance(template, str) and not template.strip()):
+        return None
+    return template
+
+
+def _tlx_template(tlx: str) -> list[str]:
+    return [
+        tlx.replace("{", "{{").replace("}", "}}"), "check", "{spec}", "-tlc", "-config", "{cfg}",
+        "-workers", "1", "-coverage", "1", "-metadir", "{metadir}",
+    ]
+
+
+def build_checker_cmd(template: str | Sequence[str], *, spec: str, cfg: str, metadir: str) -> list[str]:
+    try:
+        tokens = shlex.split(template) if isinstance(template, str) else list(template)
         if not tokens:
             raise TraceValidationError("Checker command is empty")
-        return [token.format(**values) for token in tokens]
-    except (KeyError, ValueError) as exc:
-        raise TraceValidationError(f"Invalid checker command template {raw!r}: {exc}") from exc
+        return [token.format(spec=spec, cfg=cfg, metadir=metadir) for token in tokens]
+    except (KeyError, IndexError, ValueError) as exc:
+        raise TraceValidationError(f"Invalid checker command template {template!r}: {exc}") from exc
 
 
-def validate_trace_events(
-    spec: Path,
-    events: Sequence[Mapping[str, object]],
-    *,
-    trace_tla: Path | None = None,
-    trace_cfg: Path | None = None,
-    checker_cmd: str | Sequence[str] | None = None,
-    label: str | None = None,
-) -> dict[str, int]:
-    name = label or spec.name
-    if not events:
-        raise TraceValidationError(f"{name}: trace contains no events")
-    if trace_tla is None or trace_cfg is None:
-        spec_dir, found_tla, found_cfg = find_trace_spec(spec)
-        trace_tla = trace_tla or found_tla
-        trace_cfg = trace_cfg or found_cfg
-    else:
-        spec_dir = spec.parent if spec.is_file() else spec
-    _require_trace_accepted(trace_cfg)
+def _analyze_run(name: str, event_count: int, returncode: int, stdout: str, stderr: str) -> dict[str, int]:
+    combined = stdout + ("\n" + stderr if stderr else "")
+    if returncode != 0 or "Model checking completed. No error has been found." not in stdout:
+        if returncode == 13 and "Error: Temporal property " in combined:
+            combined = "Temporal properties were violated.\n" + combined
+        raise TraceValidationError(f"TLA+ trace validation failed for {name} ({event_count} events):\n{combined}")
+    if not NONEMPTY_SEARCH_RE.search(stdout):
+        raise TraceValidationError(f"{name}: no reachable trace states in the completed search\n{combined}")
+    return parse_action_coverage(stdout)
+
+
+def _missing_actions(hits: Mapping[str, int], require_actions: Sequence[str]) -> list[str]:
+    return [action for action in require_actions if hits.get(action, 0) == 0]
+
+
+def _resolve_checker(checker_cmd: str | Sequence[str] | None) -> str | Sequence[str]:
+    template = _configured_checker(checker_cmd, os.environ.get("TLA_CHECKER_CMD"))
+    if template is not None:
+        return template
+    from tla_trace.tlx import ensure_tlx
+
+    try:
+        return _tlx_template(str(ensure_tlx()))
+    except FileNotFoundError as exc:
+        raise TraceValidationError(f"Checker executable not found: {exc}") from exc
+
+
+def _run_checker(
+    trace_tla: Path, module: str, template: str | Sequence[str], name: str
+) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory(prefix=f"tla-trace-{name}-") as tmp:
         work_dir = Path(tmp)
-        for src in spec_dir.iterdir():
+        for src in trace_tla.parent.iterdir():
             if src.suffix in {".tla", ".cfg"}:
                 shutil.copy2(src, work_dir / src.name)
-        for extra in (trace_tla, trace_cfg):
-            if extra.parent.resolve() != spec_dir.resolve():
-                shutil.copy2(extra, work_dir / extra.name)
-        (work_dir / "TraceData.tla").write_text(render_trace_data_module(events), encoding="utf-8")
+        (work_dir / "TraceData.tla").write_text(module, encoding="utf-8")
+        cmd = build_checker_cmd(
+            template, spec=trace_tla.name, cfg=trace_tla.with_suffix(".cfg").name, metadir=str(work_dir / "meta")
+        )
         try:
-            cmd = build_checker_cmd(checker_cmd, spec=trace_tla.name, cfg=trace_cfg.name, metadir=work_dir / "meta")
-            proc = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, check=False)
+            return subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, check=False)
         except FileNotFoundError as exc:
             raise TraceValidationError(f"Checker executable not found: {exc}") from exc
-        combined = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-        if proc.returncode != 0 or "Model checking completed. No error has been found." not in proc.stdout:
-            if proc.returncode == 13 and "Error: Temporal property " in combined:
-                combined = "Temporal properties were violated.\n" + combined
-            raise TraceValidationError(
-                f"TLA+ trace validation failed for {name} ({len(events)} events):\n{combined}"
-            )
-        if not NONEMPTY_SEARCH_RE.search(proc.stdout):
-            raise TraceValidationError(f"{name}: no reachable trace states in the completed search\n{combined}")
-        return parse_action_coverage(proc.stdout)
 
 
 def validate_traces(
     spec: Path,
     traces: Sequence[Sequence[Mapping[str, object]]],
     *,
-    trace_tla: Path | None = None,
-    trace_cfg: Path | None = None,
-    require_actions: Sequence[str] | None = None,
+    require_actions: Sequence[str] = (),
     checker_cmd: str | Sequence[str] | None = None,
     label: str | None = None,
 ) -> dict[str, int]:
     name = label or spec.name
     if not traces:
         raise TraceValidationError(f"{name}: no traces supplied")
-    total_hits: dict[str, int] = {}
-    for events in traces:
-        hits = validate_trace_events(
-            spec,
-            events,
-            trace_tla=trace_tla,
-            trace_cfg=trace_cfg,
-            checker_cmd=checker_cmd,
-            label=name,
+    if not all(traces):
+        raise TraceValidationError(f"{name}: trace contains no events")
+    modules = [render_trace_data_module(events) for events in traces]
+    trace_tla = _load_trace_spec(spec)
+    template = _resolve_checker(checker_cmd)
+    hits: Counter[str] = Counter()
+    for events, module in zip(traces, modules):
+        proc = _run_checker(trace_tla, module, template, name)
+        hits.update(_analyze_run(name, len(events), proc.returncode, proc.stdout, proc.stderr))
+    missing = _missing_actions(hits, require_actions)
+    if missing:
+        raise TraceValidationError(
+            f"TLA+ trace coverage missing required actions for {name}: {missing} (observed: {sorted(hits)})"
         )
-        for action, count in hits.items():
-            total_hits[action] = total_hits.get(action, 0) + count
-    if require_actions:
-        missing = [action for action in require_actions if total_hits.get(action, 0) == 0]
-        if missing:
-            raise TraceValidationError(
-                f"TLA+ trace coverage missing required actions for {name}: {missing} (observed: {sorted(total_hits)})"
-            )
-    return total_hits
-
-
-def validate_trace_files(
-    spec: Path,
-    trace_paths: Sequence[Path],
-    *,
-    trace_tla: Path | None = None,
-    trace_cfg: Path | None = None,
-    require_actions: Sequence[str] | None = None,
-    checker_cmd: str | Sequence[str] | None = None,
-    label: str | None = None,
-) -> dict[str, int]:
-    return validate_traces(
-        spec,
-        [load_ndjson(path) for path in trace_paths],
-        trace_tla=trace_tla,
-        trace_cfg=trace_cfg,
-        require_actions=require_actions,
-        checker_cmd=checker_cmd,
-        label=label,
-    )
+    return dict(hits)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,7 +268,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         required = [item.strip() for item in args.require_actions.split(",") if item.strip()]
-        validate_trace_files(args.spec, args.traces, require_actions=required or None, checker_cmd=args.checker_cmd)
+        traces = [load_ndjson(path) for path in args.traces]
+        validate_traces(args.spec, traces, require_actions=required, checker_cmd=args.checker_cmd)
     except (TraceValidationError, TypeError, ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

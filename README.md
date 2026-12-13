@@ -12,7 +12,7 @@ pip install tla-trace
 
 ## Example spec
 
-A trace spec must require full consumption of `TraceLog` (for example with a `TraceAccepted` property in the `.cfg`), or a diverging trace stops early and passes silently.
+The spec path is a directory holding exactly one `*Trace.tla`, or that file itself. Its `.cfg` must check `PROPERTY TraceAccepted`, a property that holds once the whole `TraceLog` is consumed, so a diverging trace cannot stop early and pass.
 
 `counter/CounterTrace.tla`:
 
@@ -74,11 +74,10 @@ tla-trace counter trace.ndjson \
 
 ```python
 from pathlib import Path
-from tla_trace import validate_trace_events, validate_traces
+from tla_trace import validate_traces
 
 events = [{"event": "Inc", "x": 1}, {"event": "Reset", "x": 0}]
-hits = validate_trace_events(Path("counter"), events)
-validate_traces(Path("counter"), [events], require_actions=["StepInc", "StepReset"])
+hits = validate_traces(Path("counter"), [events], require_actions=["StepInc", "StepReset"])
 ```
 
 ## License

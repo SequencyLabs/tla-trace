@@ -9,15 +9,20 @@ import pytest
 from tla_trace import (
     TraceValidationError,
     build_checker_cmd,
-    find_trace_spec,
     load_ndjson,
     main,
     parse_action_coverage,
     render_trace_data_module,
     to_tla_value,
-    validate_trace_events,
-    validate_trace_files,
     validate_traces,
+)
+from tla_trace.validator import (
+    _analyze_run,
+    _checks_trace_accepted,
+    _configured_checker,
+    _missing_actions,
+    _parse_ndjson,
+    _tlx_template,
 )
 
 SMOKE_SPEC = """---- MODULE Counter ----
@@ -61,20 +66,23 @@ PROPERTY TraceAccepted
 """
 
 
-def _write_smoke(spec_dir: Path) -> tuple[Path, Path, Path]:
+PASSING_OUTPUT = """2 states generated, 2 distinct states found, 0 states left on queue.
+<StepInc line 27, col 1 to line 32, col 17 of module CounterTrace>: 1:1
+Model checking completed. No error has been found.
+"""
+EVENTS = [{"event": "Inc", "x": 1}]
+
+
+def _write_smoke(spec_dir: Path) -> Path:
     spec_dir.mkdir(parents=True, exist_ok=True)
     (spec_dir / "Counter.tla").write_text(SMOKE_SPEC, encoding="utf-8")
-    trace_tla = spec_dir / "CounterTrace.tla"
-    trace_cfg = spec_dir / "CounterTrace.cfg"
-    trace_tla.write_text(SMOKE_TRACE_SPEC, encoding="utf-8")
-    trace_cfg.write_text(SMOKE_TRACE_CFG, encoding="utf-8")
-    return spec_dir, trace_tla, trace_cfg
+    (spec_dir / "CounterTrace.tla").write_text(SMOKE_TRACE_SPEC, encoding="utf-8")
+    (spec_dir / "CounterTrace.cfg").write_text(SMOKE_TRACE_CFG, encoding="utf-8")
+    return spec_dir
 
 
-def _write_fake_checker(tmp_path: Path, body: str) -> Path:
-    script = tmp_path / "fake_checker.py"
-    script.write_text(body, encoding="utf-8")
-    return script
+def _checker(stdout: str, exit_code: int = 0) -> list[str]:
+    return [sys.executable, "-c", f"import sys; sys.stdout.write({stdout!r}); sys.exit({exit_code})", "{spec}"]
 
 
 def test_to_tla_value_renders_supported_types() -> None:
@@ -116,28 +124,130 @@ def test_render_trace_data_module() -> None:
     )
 
 
-def test_load_ndjson_valid_and_errors(tmp_path: Path) -> None:
+def test_parse_ndjson_skips_blank_lines() -> None:
+    text = '\n{"event": "Inc", "x": 1}\n  \n{"event": "Reset", "x": 0}\n'
+    assert _parse_ndjson(text, "t.ndjson") == [{"event": "Inc", "x": 1}, {"event": "Reset", "x": 0}]
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        ("\n   \n", "t.ndjson: trace contains no events"),
+        ("[1, 2]\n", "t.ndjson:1: expected JSON object, got list"),
+        ('{"event": "Inc"}\n{broken\n', "t.ndjson:2: invalid JSON"),
+    ],
+)
+def test_parse_ndjson_rejects_bad_input(text: str, match: str) -> None:
+    with pytest.raises(TraceValidationError, match=match):
+        _parse_ndjson(text, "t.ndjson")
+
+
+def test_load_ndjson_reads_file_and_reports_missing(tmp_path: Path) -> None:
     trace_file = tmp_path / "good.ndjson"
-    trace_file.write_text('\n{"event": "Inc", "x": 1}\n  \n{"event": "Reset", "x": 0}\n', encoding="utf-8")
-    assert load_ndjson(trace_file) == [{"event": "Inc", "x": 1}, {"event": "Reset", "x": 0}]
-
-    empty_file = tmp_path / "empty.ndjson"
-    empty_file.write_text("\n   \n", encoding="utf-8")
-    with pytest.raises(TraceValidationError, match="no events"):
-        load_ndjson(empty_file)
-
-    non_object = tmp_path / "list.ndjson"
-    non_object.write_text("[1, 2]\n", encoding="utf-8")
-    with pytest.raises(TraceValidationError, match="list.ndjson:1: expected JSON object"):
-        load_ndjson(non_object)
-
-    bad_json = tmp_path / "bad.ndjson"
-    bad_json.write_text('{"event": "Inc"}\n{broken\n', encoding="utf-8")
-    with pytest.raises(TraceValidationError, match="bad.ndjson:2: invalid JSON"):
-        load_ndjson(bad_json)
-
+    trace_file.write_text('{"event": "Inc", "x": 1}\n', encoding="utf-8")
+    assert load_ndjson(trace_file) == EVENTS
     with pytest.raises(TraceValidationError, match="missing.ndjson"):
         load_ndjson(tmp_path / "missing.ndjson")
+
+
+@pytest.mark.parametrize(
+    ("cfg", "accepted"),
+    [
+        (SMOKE_TRACE_CFG, True),
+        ("SPECIFICATION TraceSpec\nPROPERTIES\n  Other\n  TraceAccepted \\* required\n", True),
+        ("SPECIFICATION TraceSpec PROPERTY TraceAccepted\n", True),
+        ("SPECIFICATION TraceSpec\n", False),
+        ("SPECIFICATION Spec\n\\* PROPERTY TraceAccepted\n", False),
+        ("INVARIANT TraceAccepted\n", False),
+        ("PROPERTY Other\nINVARIANT Inv TraceAccepted\n", False),
+    ],
+)
+def test_checks_trace_accepted(cfg: str, accepted: bool) -> None:
+    assert _checks_trace_accepted(cfg) is accepted
+
+
+@pytest.mark.parametrize(
+    ("checker_cmd", "env_cmd", "expected"),
+    [
+        ("explicit {spec}", "env {spec}", "explicit {spec}"),
+        (["explicit"], None, ["explicit"]),
+        ([], "env {spec}", []),
+        (None, "env {spec}", "env {spec}"),
+        (None, None, None),
+        (None, "  ", None),
+        ("", "env {spec}", None),
+    ],
+)
+def test_configured_checker_prefers_explicit_then_env(
+    checker_cmd: str | list[str] | None, env_cmd: str | None, expected: str | list[str] | None
+) -> None:
+    assert _configured_checker(checker_cmd, env_cmd) == expected
+
+
+def test_tlx_template_escapes_braces_in_binary_path() -> None:
+    cmd = build_checker_cmd(_tlx_template("/cache/{x}/tlx"), spec="A.tla", cfg="A.cfg", metadir="/m")
+    assert cmd == [
+        "/cache/{x}/tlx", "check", "A.tla", "-tlc", "-config", "A.cfg",
+        "-workers", "1", "-coverage", "1", "-metadir", "/m",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("checker {spec} -config {cfg} -metadir {metadir}", ["checker", "A.tla", "-config", "A.cfg", "-metadir", "/a b/meta"]),
+        ("checker '{metadir}'", ["checker", "/a b/meta"]),
+        (["java", "-cp", "/opt/tla2tools.jar", "tlc2.TLC", "-config", "{cfg}", "{spec}"],
+         ["java", "-cp", "/opt/tla2tools.jar", "tlc2.TLC", "-config", "A.cfg", "A.tla"]),
+    ],
+)
+def test_build_checker_cmd_fills_placeholders(template: str | list[str], expected: list[str]) -> None:
+    assert build_checker_cmd(template, spec="A.tla", cfg="A.cfg", metadir="/a b/meta") == expected
+
+
+@pytest.mark.parametrize(
+    ("template", "match"),
+    [
+        ("checker {unknown}", "Invalid checker command template"),
+        ("checker {0}", "Invalid checker command template"),
+        ('checker "unclosed', "Invalid checker command template"),
+        ([], "Checker command is empty"),
+        ("   ", "Checker command is empty"),
+    ],
+)
+def test_build_checker_cmd_rejects_bad_templates(template: str | list[str], match: str) -> None:
+    with pytest.raises(TraceValidationError, match=match):
+        build_checker_cmd(template, spec="A.tla", cfg="A.cfg", metadir="/m")
+
+
+def test_analyze_run_returns_coverage() -> None:
+    assert _analyze_run("counter", 1, 0, PASSING_OUTPUT, "") == {"StepInc": 1}
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "match"),
+    [
+        (13, "", "Error: Temporal property TraceAccepted is violated.\n", "(?s)Temporal properties were violated.*TraceAccepted"),
+        (12, "Error: Invariant Inv is violated.\n", "", "^TLA\\+ trace validation failed for counter \\(1 events\\)"),
+        (13, "Error: Deadlock reached.\n", "", "^TLA\\+ trace validation failed"),
+        (0, "2 states generated, 2 distinct states found, 0 states left on queue.\n", "", "trace validation failed"),
+        (1, PASSING_OUTPUT, "boom", "(?s)trace validation failed.*boom"),
+        (
+            0,
+            "0 states generated, 0 distinct states found, 0 states left on queue.\n"
+            "Model checking completed. No error has been found.\n",
+            "",
+            "no reachable trace states",
+        ),
+    ],
+)
+def test_analyze_run_rejects_failed_or_vacuous_runs(returncode: int, stdout: str, stderr: str, match: str) -> None:
+    with pytest.raises(TraceValidationError, match=match):
+        _analyze_run("counter", 1, returncode, stdout, stderr)
+
+
+def test_missing_actions_keeps_required_order() -> None:
+    assert _missing_actions({"A": 1, "B": 0}, ["C", "B", "A"]) == ["C", "B"]
 
 
 def test_parse_action_coverage() -> None:
@@ -151,73 +261,62 @@ def test_parse_action_coverage() -> None:
     assert parse_action_coverage(output) == {"StepInc": 6, "StepReset": 3}
 
 
-def test_find_trace_spec_variants(tmp_path: Path) -> None:
-    spec_dir, trace_tla, trace_cfg = _write_smoke(tmp_path / "counter")
-    assert find_trace_spec(spec_dir) == (spec_dir, trace_tla, trace_cfg)
-    assert find_trace_spec(trace_tla) == (spec_dir, trace_tla, trace_cfg)
-
-    with pytest.raises(TraceValidationError, match="Unknown TLA\\+ spec path"):
-        find_trace_spec(tmp_path / "missing")
-
-    empty_dir = tmp_path / "empty"
-    empty_dir.mkdir()
-    with pytest.raises(TraceValidationError, match="Expected exactly one \\*Trace.tla"):
-        find_trace_spec(empty_dir)
-
-    dup_dir = tmp_path / "dup"
-    dup_dir.mkdir()
-    (dup_dir / "ATrace.tla").write_text("", encoding="utf-8")
-    (dup_dir / "BTrace.tla").write_text("", encoding="utf-8")
-    with pytest.raises(TraceValidationError, match="Expected exactly one \\*Trace.tla"):
-        find_trace_spec(dup_dir)
-
-    no_cfg = tmp_path / "nocfg"
-    no_cfg.mkdir()
-    (no_cfg / "OnlyTrace.tla").write_text("", encoding="utf-8")
-    with pytest.raises(TraceValidationError, match="Missing trace config"):
-        find_trace_spec(no_cfg)
+@pytest.mark.parametrize(
+    ("layout", "match"),
+    [
+        ({}, "Unknown TLA\\+ spec path"),
+        ({"Other.tla": ""}, "Expected exactly one \\*Trace.tla"),
+        ({"ATrace.tla": "", "BTrace.tla": ""}, "Expected exactly one \\*Trace.tla"),
+        ({"OnlyTrace.tla": ""}, "Missing trace config"),
+        ({"OnlyTrace.tla": "", "OnlyTrace.cfg": "SPECIFICATION TraceSpec\n"}, "must check PROPERTY TraceAccepted"),
+    ],
+)
+def test_rejects_unusable_trace_specs(tmp_path: Path, layout: dict[str, str], match: str) -> None:
+    spec = tmp_path / "spec"
+    if layout:
+        spec.mkdir()
+    for name, text in layout.items():
+        (spec / name).write_text(text, encoding="utf-8")
+    with pytest.raises(TraceValidationError, match=match):
+        validate_traces(spec, [EVENTS], checker_cmd=_checker(PASSING_OUTPUT))
 
 
-def test_build_checker_cmd_placeholders_env_and_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    metadir = tmp_path / "dir with spaces" / "meta"
-    cmd = build_checker_cmd(
-        "everystate check {spec} -config {cfg} -metadir {metadir}",
-        spec="CounterTrace.tla",
-        cfg="CounterTrace.cfg",
-        metadir=metadir,
-    )
-    assert cmd == ["everystate", "check", "CounterTrace.tla", "-config", "CounterTrace.cfg", "-metadir", str(metadir)]
+def test_accepts_trace_dir_or_trace_file(tmp_path: Path) -> None:
+    spec_dir = _write_smoke(tmp_path / "counter")
+    for spec in (spec_dir, spec_dir / "CounterTrace.tla"):
+        assert validate_traces(spec, [EVENTS], checker_cmd=_checker(PASSING_OUTPUT)) == {"StepInc": 1}
 
-    seq_cmd = build_checker_cmd(
-        ["java", "-cp", "/opt/tla2tools.jar", "tlc2.TLC", "-config", "{cfg}", "{spec}"],
-        spec="CounterTrace.tla",
-        cfg="CounterTrace.cfg",
-        metadir=metadir,
-    )
-    assert seq_cmd == ["java", "-cp", "/opt/tla2tools.jar", "tlc2.TLC", "-config", "CounterTrace.cfg", "CounterTrace.tla"]
 
-    monkeypatch.setenv("TLA_CHECKER_CMD", "custom-checker {spec} {cfg} {metadir}")
-    env_cmd = build_checker_cmd(None, spec="A.tla", cfg="A.cfg", metadir=metadir)
-    assert env_cmd == ["custom-checker", "A.tla", "A.cfg", str(metadir)]
+def test_reads_checker_from_env_only_without_explicit_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec_dir = _write_smoke(tmp_path / "counter")
+    monkeypatch.setenv("TLA_CHECKER_CMD", shlex.join(_checker(PASSING_OUTPUT)))
+    assert validate_traces(spec_dir, [EVENTS]) == {"StepInc": 1}
+    with pytest.raises(TraceValidationError, match="Checker executable not found"):
+        validate_traces(spec_dir, [EVENTS], checker_cmd=["definitely-not-a-real-binary-xyz", "{spec}"])
 
-    override_cmd = build_checker_cmd(["override", "{spec}"], spec="A.tla", cfg="A.cfg", metadir=metadir)
-    assert override_cmd == ["override", "A.tla"]
 
-    with pytest.raises(TraceValidationError, match="Invalid checker command template"):
-        build_checker_cmd("checker {unknown}", spec="A.tla", cfg="A.cfg", metadir=metadir)
-
-    with pytest.raises(TraceValidationError, match="Invalid checker command template"):
-        build_checker_cmd('checker "unclosed', spec="A.tla", cfg="A.cfg", metadir=metadir)
-
-    with pytest.raises(TraceValidationError, match="Checker command is empty"):
-        build_checker_cmd([], spec="A.tla", cfg="A.cfg", metadir=metadir)
+@pytest.mark.parametrize(
+    ("traces", "checker_cmd", "match"),
+    [
+        ([], _checker(PASSING_OUTPUT), "no traces supplied"),
+        ([EVENTS, []], _checker(PASSING_OUTPUT), "trace contains no events"),
+        ([EVENTS], _checker("Error: Temporal property TraceAccepted is violated.\n", 13), "Temporal properties were violated"),
+        ([EVENTS], _checker(PASSING_OUTPUT), "missing required actions for counter: \\['StepReset'\\]"),
+    ],
+)
+def test_reports_validation_failures(
+    tmp_path: Path, traces: list[list[dict[str, object]]], checker_cmd: list[str], match: str
+) -> None:
+    spec_dir = _write_smoke(tmp_path / "counter")
+    with pytest.raises(TraceValidationError, match=match):
+        validate_traces(spec_dir, traces, require_actions=["StepInc", "StepReset"], checker_cmd=checker_cmd)
 
 
 def test_custom_checker_execution_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    spec_dir, _, _ = _write_smoke(tmp_path / "counter")
+    spec_dir = _write_smoke(tmp_path / "counter")
     record_path = tmp_path / "recorded.json"
-    checker = _write_fake_checker(
-        tmp_path,
+    checker = tmp_path / "fake_checker.py"
+    checker.write_text(
         f"""
 import json, sys
 from pathlib import Path
@@ -233,18 +332,19 @@ print("<StepInc line 27, col 1 to line 32, col 17 of module CounterTrace>: 2:2")
 print("<StepReset line 33, col 1 to line 38, col 17 of module CounterTrace>: 1:1")
 print("Model checking completed. No error has been found.")
 """,
+        encoding="utf-8",
     )
     cmd_template = f"{shlex.quote(sys.executable)} {shlex.quote(str(checker))} {{spec}} {{cfg}} {{metadir}}"
     trace_file = tmp_path / "trace.ndjson"
     trace_file.write_text('{"event": "Inc", "x": 1}\n{"event": "Reset", "x": 0}\n', encoding="utf-8")
 
-    hits = validate_trace_files(
+    hits = validate_traces(
         spec_dir,
-        [trace_file],
+        [load_ndjson(trace_file), load_ndjson(trace_file)],
         require_actions=["StepInc", "StepReset"],
         checker_cmd=cmd_template,
     )
-    assert hits == {"StepInc": 2, "StepReset": 1}
+    assert hits == {"StepInc": 4, "StepReset": 2}
 
     recorded = json.loads(record_path.read_text(encoding="utf-8"))
     assert recorded["argv"][:2] == ["CounterTrace.tla", "CounterTrace.cfg"]
@@ -260,77 +360,10 @@ print("Model checking completed. No error has been found.")
     assert "StepMissing" in capsys.readouterr().err
 
 
-def test_error_reporting_for_checker_failures(tmp_path: Path) -> None:
-    spec_dir, _, _ = _write_smoke(tmp_path / "counter")
-    events = [{"event": "Inc", "x": 1}]
-
-    with pytest.raises(TraceValidationError, match="no events"):
-        validate_trace_events(spec_dir, [])
-
-    with pytest.raises(TraceValidationError, match="no traces supplied"):
-        validate_traces(spec_dir, [])
-
-    with pytest.raises(TraceValidationError, match="Checker executable not found"):
-        validate_trace_events(spec_dir, events, checker_cmd=["definitely-not-a-real-binary-xyz", "{spec}"])
-
-    temporal_fail = _write_fake_checker(
-        tmp_path,
-        """
-import sys
-print("Error: Temporal property TraceAccepted is violated.")
-sys.exit(13)
-""",
-    )
-    with pytest.raises(TraceValidationError, match="Temporal properties were violated"):
-        validate_trace_events(spec_dir, events, checker_cmd=[sys.executable, str(temporal_fail), "{spec}"])
-
-    vacuous = _write_fake_checker(
-        tmp_path,
-        """
-print("0 states generated, 0 distinct states found, 0 states left on queue.")
-print("Model checking completed. No error has been found.")
-""",
-    )
-    with pytest.raises(TraceValidationError, match="no reachable trace states"):
-        validate_trace_events(spec_dir, events, checker_cmd=[sys.executable, str(vacuous), "{spec}"])
-
-
 def test_cli_reports_float_value_without_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    spec_dir, _, _ = _write_smoke(tmp_path / "counter")
+    spec_dir = _write_smoke(tmp_path / "counter")
     trace = tmp_path / "float.ndjson"
     trace.write_text('{"event": "Inc", "x": 1.5}\n', encoding="utf-8")
     rc = main([str(spec_dir), str(trace), "--checker-cmd", "true {spec}"])
     assert rc == 1
     assert "float" in capsys.readouterr().err
-
-
-def test_trace_cfg_must_include_property_trace_accepted(tmp_path: Path) -> None:
-    spec_dir, trace_tla, trace_cfg = _write_smoke(tmp_path / "counter")
-    checker = _write_fake_checker(
-        tmp_path,
-        """
-print("2 states generated, 2 distinct states found, 0 states left on queue.")
-print("<StepInc line 27, col 1 to line 32, col 17 of module CounterTrace>: 1:1")
-print("Model checking completed. No error has been found.")
-""",
-    )
-    cmd = [sys.executable, str(checker), "{spec}"]
-
-    trace_cfg.write_text("SPECIFICATION TraceSpec\nCHECK_DEADLOCK FALSE\n", encoding="utf-8")
-    with pytest.raises(TraceValidationError, match="PROPERTY TraceAccepted"):
-        validate_trace_events(spec_dir, [{"event": "Inc", "x": 1}], trace_tla=trace_tla, trace_cfg=trace_cfg, checker_cmd=cmd)
-
-    trace_cfg.write_text(
-        "SPECIFICATION TraceSpec\nCHECK_DEADLOCK FALSE\n\\* PROPERTY TraceAccepted\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(TraceValidationError, match="PROPERTY TraceAccepted"):
-        validate_trace_events(spec_dir, [{"event": "Inc", "x": 1}], trace_tla=trace_tla, trace_cfg=trace_cfg, checker_cmd=cmd)
-
-    trace_cfg.write_text(
-        "SPECIFICATION TraceSpec\nCHECK_DEADLOCK FALSE\nPROPERTIES\n  TraceAccepted\n",
-        encoding="utf-8",
-    )
-    assert validate_trace_events(
-        spec_dir, [{"event": "Inc", "x": 1}], trace_tla=trace_tla, trace_cfg=trace_cfg, checker_cmd=cmd
-    ) == {"StepInc": 1}

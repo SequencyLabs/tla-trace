@@ -7,20 +7,38 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 REVISION = "e5dffafd5419e069ccd854d7aa674d18631eea15"
 
 
+def _binary_path(cache_dir: str | None, home: Path, system: str, machine: str) -> Path:
+    cache = home / ".cache" / "tla" if cache_dir is None else Path(cache_dir)
+    return cache / f"{system}-{machine}" / REVISION / "tlx"
+
+
+def _skip_trace(env: Mapping[str, str], *, binary_present: bool, cargo_present: bool) -> bool:
+    if env.get("TLA_TRACE_REQUIRED") == "1" or env.get("TLA_CHECKER_CMD"):
+        return False
+    return not (binary_present or cargo_present)
+
+
+def _install_cmd(root: str) -> list[str]:
+    return [
+        "cargo", "install", "--locked", "--git", "https://github.com/tlaplus-x/tlx",
+        "--rev", REVISION, "--root", root, "tlx",
+    ]
+
+
 def cached_binary() -> Path:
-    cache = Path(os.environ.get("TLA_CACHE_DIR", Path.home() / ".cache" / "tla")).resolve()
-    return cache / f"{sys.platform}-{platform.machine()}" / REVISION / "tlx"
+    return _binary_path(os.environ.get("TLA_CACHE_DIR"), Path.home(), sys.platform, platform.machine()).resolve()
 
 
 def should_skip_trace() -> bool:
-    if os.environ.get("TLA_TRACE_REQUIRED") == "1" or os.environ.get("TLA_CHECKER_CMD"):
-        return False
-    return not (cached_binary().is_file() or shutil.which("cargo"))
+    return _skip_trace(
+        os.environ, binary_present=cached_binary().is_file(), cargo_present=shutil.which("cargo") is not None
+    )
 
 
 def ensure_tlx() -> Path:
@@ -36,10 +54,7 @@ def ensure_tlx() -> Path:
             return binary
         with tempfile.TemporaryDirectory(dir=binary.parent) as staging:
             subprocess.run(
-                [
-                    "cargo", "install", "--locked", "--git", "https://github.com/tlaplus-x/tlx",
-                    "--rev", REVISION, "--root", staging, "tlx",
-                ],
+                _install_cmd(staging),
                 cwd=Path(__file__).resolve().parent,
                 env=os.environ | {"CARGO_PROFILE_RELEASE_STRIP": "symbols"},
                 stdout=sys.stderr,
