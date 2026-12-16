@@ -4,11 +4,7 @@ This repository is a read-only mirror from our internal codebase. We monitor iss
 
 `tla-trace` validates NDJSON execution traces against TLA+ specifications with any TLC-compatible checker. It requires Python 3.10 or newer and has zero Python runtime dependencies.
 
-## Install
-
-```sh
-pip install tla-trace
-```
+Install with `pip install tla-trace`. On POSIX the default checker builds TLX with Cargo on first use.
 
 ## Example spec
 
@@ -38,47 +34,12 @@ SPECIFICATION TraceSpec
 PROPERTY TraceAccepted
 ```
 
-Run it against an NDJSON file (one JSON object per line):
-
-```sh
-tla-trace counter run1.ndjson --require-actions StepInc,StepReset
-```
-
-JSON mapping:
-- `null` -> `"NONE"`
-- `true` / `false` -> `TRUE` / `FALSE`
-- integers -> TLA+ integers (floats fail)
-- strings -> escaped TLA+ strings
-- arrays -> `<<...>>`
-- objects -> `[k |-> v]` (`[x \in {} |-> x]` when empty)
+Run `tla-trace counter run1.ndjson --require-actions StepInc,StepReset` with one JSON object per line.
+Use integers for numbers. JSON null maps to the string "NONE".
 
 ## Model checkers
 
 Pass a command template with `--checker-cmd` or `TLA_CHECKER_CMD`. Placeholders: `{spec}`, `{cfg}`, `{metadir}`.
-
-TLX (default on POSIX; builds a pinned `tlx` binary with Cargo on first use):
-
-```sh
-tla-trace counter trace.ndjson \
-  --checker-cmd "tlx check {spec} -tlc -config {cfg} -workers 1 -coverage 1 -metadir {metadir}"
-```
-
-Java TLC:
-
-```sh
-tla-trace counter trace.ndjson \
-  --checker-cmd "java -cp /path/to/tla2tools.jar tlc2.TLC -config {cfg} -workers 1 -coverage 1 -metadir {metadir} {spec}"
-```
-
-## Python API
-
-```python
-from pathlib import Path
-from tla_trace import validate_traces
-
-events = [{"event": "Inc", "x": 1}, {"event": "Reset", "x": 0}]
-hits = validate_traces(Path("counter"), [events], require_actions=["StepInc", "StepReset"])
-```
 
 ## License
 
